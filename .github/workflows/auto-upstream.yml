@@ -1,0 +1,229 @@
+name: Auto-follow upstream release
+
+# Merges the latest stable upstream release tag into armv7 and dispatches
+# build-armv7.yml. Never updates version JSON; the operating system reconciles
+# versions after the image exists.
+
+# yamllint disable-line rule:truthy
+on:
+  schedule:
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Merge upstream release and dispatch armv7 build"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+concurrency:
+  group: auto-upstream-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: home-assistant/plugin-multicast
+  IMAGE: ghcr.io/${{ github.repository_owner }}/armv7-hassio-multicast
+  BUILD_WORKFLOW: build-armv7.yml
+  TARGET_BRANCH: armv7
+
+jobs:
+  auto-upstream:
+    name: Follow upstream stable release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout target branch
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: armv7
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Resolve latest upstream stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLY: ${{ (github.event_name == 'workflow_dispatch' && inputs.apply == true) || (github.event_name == 'schedule' && vars.AUTO_RELEASE_ENABLED == 'true') }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')
+          if [ -z "${tag}" ] || [ "${tag}" = "null" ]; then
+            echo "::error::Could not resolve latest stable release for ${UPSTREAM_REPO}"
+            exit 1
+          fi
+          if ! [[ "${tag}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Latest upstream release tag '${tag}' is not a stable version tag"
+            exit 1
+          fi
+          version="${tag#v}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "apply=${APPLY}" >> "${GITHUB_OUTPUT}"
+          echo "Upstream ${UPSTREAM_REPO}: latest stable release ${tag} (version ${version})"
+          echo "Mode: ${APPLY}"
+
+      - name: Fetch upstream release tag
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tag_ref="refs/auto-upstream/upstream-tag"
+          git fetch --no-tags --force "https://github.com/${UPSTREAM_REPO}.git" "+refs/tags/${TAG}:${tag_ref}"
+          git rev-parse --verify "${tag_ref}^{commit}" >/dev/null
+          echo "Fetched ${UPSTREAM_REPO} tag ${TAG} into ${tag_ref}"
+
+      - name: Detect merge state and image tag
+        id: detect
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          image_exists() {
+            local image="$1"
+            local repo="${image#ghcr.io/}"
+            local tag="${repo##*:}"
+            repo="${repo%:*}"
+            local token status
+            if ! token=$(curl -fsS --retry 3 --retry-delay 2 \
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo}:pull" \
+              | jq -r '.token // empty'); then
+              return 2
+            fi
+            if [ -z "${token}" ]; then
+              return 2
+            fi
+            if ! status=$(curl -sS --retry 3 --retry-delay 2 -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${token}" \
+              -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+              "https://ghcr.io/v2/${repo}/manifests/${tag}"); then
+              return 2
+            fi
+            case "${status}" in
+              200) return 0 ;;
+              404) return 1 ;;
+              *)
+                echo "::warning::Unexpected GHCR status ${status} for ${image}" >&2
+                return 2
+                ;;
+            esac
+          }
+
+          tag_ref="refs/auto-upstream/upstream-tag"
+          if git merge-base --is-ancestor "${tag_ref}" HEAD; then
+            merged=true
+          else
+            merged=false
+          fi
+
+          image_status=0
+          image_exists "${IMAGE}:${VERSION}" || image_status=$?
+          case "${image_status}" in
+            0) image_present=true ;;
+            1) image_present=false ;;
+            *)
+              echo "::error::Unable to verify whether ${IMAGE}:${VERSION} exists in GHCR"
+              exit 1
+              ;;
+          esac
+
+          echo "merged=${merged}" >> "${GITHUB_OUTPUT}"
+          echo "image_exists=${image_present}" >> "${GITHUB_OUTPUT}"
+          if [ "${merged}" = "true" ]; then
+            echo "Upstream ${TAG} is already an ancestor of ${TARGET_BRANCH}; no merge needed."
+          else
+            echo "Upstream ${TAG} is not merged into ${TARGET_BRANCH} yet."
+          fi
+          if [ "${image_present}" = "true" ]; then
+            echo "Image tag ${IMAGE}:${VERSION} already exists in GHCR."
+          else
+            echo "Image tag ${IMAGE}:${VERSION} is missing from GHCR."
+          fi
+
+      - name: Dry run report
+        if: ${{ !((github.event_name == 'workflow_dispatch' && inputs.apply == true) || (github.event_name == 'schedule' && vars.AUTO_RELEASE_ENABLED == 'true')) }}
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+          MERGED: ${{ steps.detect.outputs.merged }}
+          IMAGE_PRESENT: ${{ steps.detect.outputs.image_exists }}
+        run: |
+          set -euo pipefail
+          if [ "${MERGED}" = "true" ]; then
+            if [ "${IMAGE_PRESENT}" = "true" ]; then
+              echo "Dry run: ${UPSTREAM_REPO} ${TAG} is merged and ${IMAGE}:${VERSION} exists; would no-op."
+            else
+              echo "Dry run: ${UPSTREAM_REPO} ${TAG} is merged but ${IMAGE}:${VERSION} is missing; would dispatch a repair build."
+            fi
+          else
+            echo "Dry run: would merge ${UPSTREAM_REPO} ${TAG} into ${TARGET_BRANCH} and push a merge commit with [skip ci]."
+            if [ "${IMAGE_PRESENT}" = "true" ]; then
+              echo "Dry run: ${IMAGE}:${VERSION} already exists; would skip build dispatch."
+            else
+              echo "Dry run: would dispatch ${BUILD_WORKFLOW} with version=${VERSION} and push=true."
+            fi
+          fi
+          echo "Dry run only; no changes were pushed and no workflows were dispatched."
+
+      - name: Apply upstream sync
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.apply == true) || (github.event_name == 'schedule' && vars.AUTO_RELEASE_ENABLED == 'true') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+          MERGED: ${{ steps.detect.outputs.merged }}
+          IMAGE_PRESENT: ${{ steps.detect.outputs.image_exists }}
+        run: |
+          set -euo pipefail
+          tag_ref="refs/auto-upstream/upstream-tag"
+
+          if [ "${MERGED}" = "true" ]; then
+            if [ "${IMAGE_PRESENT}" = "true" ]; then
+              echo "Upstream ${TAG} is already merged and ${IMAGE}:${VERSION} exists; nothing to do."
+              exit 0
+            fi
+            echo "Upstream ${TAG} is already merged but ${IMAGE}:${VERSION} is missing; dispatching repair build."
+          else
+            echo "Merging ${UPSTREAM_REPO} ${TAG} into ${TARGET_BRANCH}."
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if ! git merge --no-edit --no-ff -m "Merge upstream ${UPSTREAM_REPO} ${TAG} into ${TARGET_BRANCH} [skip ci]" "${tag_ref}"; then
+              conflicts=$(git diff --name-only --diff-filter=U || true)
+              git merge --abort || true
+              issue_title="Auto-upstream merge conflict: ${UPSTREAM_REPO} ${TAG}"
+              issue_body=$(cat <<EOF
+          Automatic merge of upstream release ${TAG} into ${TARGET_BRANCH} failed due to conflicts.
+
+          - Upstream repository: ${UPSTREAM_REPO}
+          - Tag: ${TAG}
+          - Version: ${VERSION}
+          - Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          Conflicting files:
+          ${conflicts:-(unknown)}
+
+          Resolve the conflicts manually on ${TARGET_BRANCH}, push the merge commit with [skip ci], then dispatch ${BUILD_WORKFLOW} with version=${VERSION} and push=true.
+          EOF
+          )
+              gh issue create --repo "${GITHUB_REPOSITORY}" --title "${issue_title}" --body "${issue_body}"
+              echo "::error::Merge conflict while merging ${UPSTREAM_REPO} ${TAG}; see created issue."
+              exit 1
+            fi
+            git push origin "HEAD:${TARGET_BRANCH}"
+            echo "Pushed merge commit $(git rev-parse HEAD) to ${TARGET_BRANCH}."
+            if [ "${IMAGE_PRESENT}" = "true" ]; then
+              echo "Image tag ${IMAGE}:${VERSION} already exists; skipping build dispatch."
+              exit 0
+            fi
+          fi
+
+          gh workflow run "${BUILD_WORKFLOW}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --ref "${TARGET_BRANCH}" \
+            -f version="${VERSION}" \
+            -f push=true
+          echo "Dispatched ${BUILD_WORKFLOW} for version ${VERSION} on ${TARGET_BRANCH}."
